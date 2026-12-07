@@ -16,6 +16,11 @@ from backend.research_agent.schemas import ResearchPlan
 from backend.research_agent.storage.research import ResearchRepository
 from backend.trace import Reporter, TraceEvent, logger, no_report
 from backend.research_agent.storage.memory import MemoryService, make_memory, time_sensitive
+from backend.research_agent.skill_engine.config import SkillSettings
+from backend.research_agent.skill_engine.engine import SkillEngine
+from backend.research_agent.skill_engine.retrieval.cross_encoder import CrossEncoderRanker
+from backend.research_agent.skill_engine.retrieval.pipeline import Pipeline
+from backend.research_agent.skill_engine.storage.registry import Registry
 from backend.validation_agent.schemas import ValidationResult
 
 
@@ -79,8 +84,13 @@ async def run_research(request: ChatRequest, settings: Settings, report: Reporte
 
     try:
         model = llm if llm is not None else make_llm(settings) if engine is not None else None
+        skills = None
+        if engine is not None:
+            skill_config = SkillSettings()
+            registry = Registry(memory.messages.db, skill_config.directory, memory.embeddings)
+            skills = SkillEngine(Pipeline(registry, CrossEncoderRanker(settings.memory_reranker_model), skill_config))
         graph = build_research_graph(model, ValidationClient(settings.validation_agent_url, settings.a2a_timeout_seconds),
-                                     repository, engine, record, memory=memory, market=market)
+                                     repository, engine, record, memory=memory, market=market, skills=skills)
         async with asyncio.timeout(settings.research_timeout_seconds):
             await graph.ainvoke({'round_id': round_id}, {'recursion_limit': 100})
     except BaseException as exc:
@@ -90,6 +100,9 @@ async def run_research(request: ChatRequest, settings: Settings, report: Reporte
             pass
         raise
     run = repository.run(round_id)
+    if run['state'] == 'completed' and skills is not None:
+        evolution = await skills.evolve(repository, round_id, model, engine)
+        await record(TraceEvent(agent='research', stage='skill_generation', detail=evolution.model_dump_json()))
     await record(TraceEvent(agent='research', stage=run['state'], detail=f"Research run {round_id}: {run['state']}"))
     reply = run['report_text'] if run['state'] == 'completed' else research_report(repository, round_id)
     snapshot = await asyncio.to_thread(market.latest)

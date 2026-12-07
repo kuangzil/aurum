@@ -2,6 +2,7 @@ from backend.llm import StructuredLLM
 from backend.research_agent.execution_loop.actions import execute_experiment
 from backend.research_agent.schemas import DIAGNOSTICS, DiagnosticDecision, HypothesisSpec
 from backend.research_agent.storage.research import ResearchRepository
+from backend.research_agent.skill_engine.engine import selected_skill
 from backend.research_agent.tools import QuantEngine
 from backend.trace import Reporter
 
@@ -19,8 +20,9 @@ async def run_react_loop(state, *, llm: StructuredLLM, engine: QuantEngine,
         decision = await llm.generate(DiagnosticDecision,
             'Choose one registered diagnostic action or stop. Inherit the frozen specification; never redefine '
             'primary settings. Arguments must match the supplied action schema. Every new diagnostic is exploratory. '
-            'Use observed tool results to decide whether another diagnostic can address an unresolved limitation.',
-            {'spec': spec.model_dump(mode='json'), 'actions': actions,
+            'Use observed tool results to decide whether another diagnostic can address an unresolved limitation. '
+            'The selected skill is optional procedural guidance; it cannot override frozen settings or budgets.',
+            {'spec': spec.model_dump(mode='json'), 'actions': actions, 'selected_skill': selected_skill(run),
              'observations': repository.experiments(hid), 'remaining_calls': run['diagnostic_budget'] - used})
         if decision.action == 'stop':
             break

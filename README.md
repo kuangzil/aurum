@@ -84,6 +84,7 @@ Application schemas are Pydantic models; the A2A 1.0 wire models are SDK Protobu
 Main files:
 
 - `backend/research_agent/`: research graph, quantitative integration contract, evidence checks, reports and schemas.
+- `backend/research_agent/skill_engine/`: [approved procedural skills](./backend/research_agent/skill_engine/README.md), staged retrieval and candidate generation from successful research.
 - `backend/research_agent/context_build_up/`: context node and sequential BM25 → bi-encoder → cross-encoder retrieval.
 - `backend/research_agent/execution_loop/`: bounded ReAct decisions in `react.py` and registered tool execution in `actions.py`; the graph binds these functions to its existing nodes.
 - `backend/validation_agent/`: independent review graph, schema, A2A server.
