@@ -8,17 +8,17 @@ from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
 from a2a.server.tasks import InMemoryTaskStore
 from a2a.types import AgentCapabilities, AgentCard, AgentInterface, AgentSkill, Message, Part, Role
-from a2a.utils.errors import InternalError, InvalidParamsError, UnsupportedOperationError
+from a2a.utils.errors import InvalidParamsError, UnsupportedOperationError
 from google.protobuf.json_format import MessageToDict, ParseDict
 from google.protobuf.struct_pb2 import Value
 from pydantic import ValidationError
 from starlette.applications import Starlette
 
 from backend.config import Settings
-from backend.llm import LLMError, StructuredLLM, make_llm
+from backend.llm import StructuredLLM, make_llm
 from backend.validation_agent.schemas import ValidationRequest
-from backend.storage.research import ReviewRepository
-from backend.storage.sqlite import Database
+from backend.research_agent.storage.research import ReviewRepository
+from backend.research_agent.storage.sqlite import Database
 from backend.validation_agent.graph import build_validation_graph
 
 logger = logging.getLogger("aurum.validation")
@@ -41,11 +41,8 @@ class ValidationExecutor(AgentExecutor):
         except ValidationError as exc:
             raise InvalidParamsError("ValidationRequest schema validation failed") from exc
         logger.info("A2A received message_id=%s; independent validation started", message.message_id)
-        try:
-            async with asyncio.timeout(self.timeout):
-                state = await self.graph.ainvoke({"request": request})
-        except (LLMError, TimeoutError) as exc:
-            raise InternalError("Validation assessment failed or timed out") from exc
+        async with asyncio.timeout(self.timeout):
+            state = await self.graph.ainvoke({"request": request})
         result = state["validation"]
         await event_queue.enqueue_event(Message(
             message_id=uuid4().hex, context_id=message.context_id,

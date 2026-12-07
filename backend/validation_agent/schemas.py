@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import Field, JsonValue, field_validator
+from pydantic import Field, JsonValue
 
 from backend.research_agent.schemas import Record
 
@@ -16,13 +16,6 @@ class Followup(Record):
     parameters: dict[str, JsonValue]
     reason: str = Field(min_length=1)
     conclusion_impact: int = Field(ge=1, le=3)
-
-    @field_validator('reason')
-    @classmethod
-    def qualitative_reason(cls, value):
-        if any(character.isdigit() for character in value):
-            raise ValueError('Put numerical followup settings in parameters, not narrative claims')
-        return value
 
 
 class Assessment(Record):

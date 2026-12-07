@@ -40,7 +40,11 @@ export function Dashboard({ onOpenChat }: { onOpenChat: () => void }) {
           if (active) setLatest(null);
           return;
         }
-        if (!response.ok) throw new Error(`Latest gold price request failed (HTTP ${response.status}).`);
+        if (!response.ok) {
+          const error = await response.text();
+          if (active) setLatestError(error);
+          return;
+        }
         const snapshot: GoldSnapshot = await response.json();
         if (active) setLatest(snapshot);
       } catch (error) {
@@ -51,7 +55,11 @@ export function Dashboard({ onOpenChat }: { onOpenChat: () => void }) {
     async function loadHistory() {
       try {
         const response = await fetch("/api/market/gold/history", { cache: "no-store" });
-        if (!response.ok) throw new Error(`Gold history request failed (HTTP ${response.status}).`);
+        if (!response.ok) {
+          const error = await response.text();
+          if (active) setHistoryError(error);
+          return;
+        }
         const data: GoldHistoryResponse = await response.json();
         data.snapshots.sort((a, b) => Date.parse(a.observed_hour_utc) - Date.parse(b.observed_hour_utc));
         if (active) setHistory(data.snapshots);

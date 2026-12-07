@@ -4,17 +4,17 @@ import json
 import logging
 import secrets
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from backend.config import ResearchSettings, Settings
 from backend.research_agent.tools import QuantEngine
-from backend.llm import LLMError, StructuredLLM
-from backend.market_data.provider import GoldAPIProvider, MarketDataUnavailable
+from backend.llm import StructuredLLM
+from backend.market_data.provider import GoldAPIProvider
 from backend.market_data.repository import GoldRepository
 from backend.market_data.service import sync_gold_price
 from backend.research_agent.service import ChatRequest, ChatResponse, run_research
-from backend.storage.memory import MemoryService, make_memory
+from backend.research_agent.storage.memory import MemoryService, make_memory
 
 
 def create_app(settings: Settings | None = None, memory: MemoryService | None = None,
@@ -24,7 +24,7 @@ def create_app(settings: Settings | None = None, memory: MemoryService | None = 
     settings = settings or Settings()
     memory = memory or make_memory(settings)
     market = market or GoldRepository(memory.messages.db, settings.gold_stale_after_seconds)
-    provider = provider or GoldAPIProvider(settings.gold_http_timeout_seconds, settings.gold_http_attempts)
+    provider = provider or GoldAPIProvider(settings.gold_http_timeout_seconds)
     logging.getLogger("aurum").setLevel(logging.INFO)
     if not logging.getLogger("aurum").handlers:
         logging.getLogger("aurum").addHandler(logging.StreamHandler())
@@ -34,7 +34,7 @@ def create_app(settings: Settings | None = None, memory: MemoryService | None = 
     async def latest_gold():
         snapshot = await asyncio.to_thread(market.latest)
         if snapshot is None:
-            raise HTTPException(404, 'No successfully ingested gold observation is available.')
+            return JSONResponse({'error': 'No successfully ingested gold observation is available.'}, status_code=404)
         return JSONResponse(snapshot, headers={'Cache-Control': 'no-store'})
 
     @app.get('/market/gold/history')
@@ -46,13 +46,10 @@ def create_app(settings: Settings | None = None, memory: MemoryService | None = 
     async def sync_gold(authorization: str | None = Header(default=None)):
         token = settings.internal_job_token.get_secret_value()
         if not token:
-            raise HTTPException(404, 'HTTP market-data trigger is disabled.')
+            return JSONResponse({'error': 'HTTP market-data trigger is disabled.'}, status_code=404)
         if not secrets.compare_digest((authorization or '').encode(), f'Bearer {token}'.encode()):
-            raise HTTPException(401, 'Invalid job authorization.')
-        try:
-            return await sync_gold_price(market, provider)
-        except MarketDataUnavailable as exc:
-            raise HTTPException(502, str(exc)) from exc
+            return JSONResponse({'error': 'Invalid job authorization.'}, status_code=401)
+        return await sync_gold_price(market, provider)
 
     @app.get("/health")
     async def health():
@@ -61,12 +58,7 @@ def create_app(settings: Settings | None = None, memory: MemoryService | None = 
     @app.post("/chat", response_model=ChatResponse)
     async def chat(body: ChatRequest, request: Request):
         if "application/x-ndjson" not in request.headers.get("accept", ""):
-            try:
-                return await run_research(body, settings, memory=memory, market=market, engine=engine, research_settings=research_settings, llm=llm)
-            except TimeoutError:
-                return JSONResponse({"error": "Research request timed out."}, status_code=504)
-            except LLMError as exc:
-                return JSONResponse({"error": str(exc)}, status_code=502)
+            return await run_research(body, settings, memory=memory, market=market, engine=engine, research_settings=research_settings, llm=llm)
 
         async def stream():
             queue: asyncio.Queue = asyncio.Queue()
@@ -80,8 +72,6 @@ def create_app(settings: Settings | None = None, memory: MemoryService | None = 
                     await queue.put({"type": "result", "result": result.model_dump()})
                 except TimeoutError:
                     await queue.put({"type": "error", "error": "Research request timed out."})
-                except LLMError as exc:
-                    await queue.put({"type": "error", "error": str(exc)})
                 except Exception:
                     logging.getLogger("aurum").exception("Research workflow failed")
                     await queue.put({"type": "error", "error": "Research workflow failed."})

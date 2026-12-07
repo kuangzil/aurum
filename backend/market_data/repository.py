@@ -2,7 +2,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from backend.market_data.provider import GoldQuote, SOURCE
-from backend.storage.sqlite import Database, utc_iso, utc_now
+from backend.research_agent.storage.sqlite import Database, utc_iso, utc_now
 
 
 class GoldRepository:

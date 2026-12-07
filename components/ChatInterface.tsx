@@ -3,7 +3,7 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import { Bot, LoaderCircle, Menu, Plus, Send, Trash2 } from "lucide-react";
-import { sendChatMessage, ChatApiError } from "@/lib/chat-api";
+import { sendChatMessage } from "@/lib/chat-api";
 import type { ResearchSession, ChatMessage, AgentTraceEvent } from "@/app/types";
 
 interface ChatInterfaceProps {
@@ -64,9 +64,12 @@ export function ChatInterface({
     try {
       const response = await sendChatMessage(
         { session_id: activeSession.threadId, message: content },
-        nextMessages,
         (event) => setProgress((events) => [...events, event]),
       );
+      if ("error" in response) {
+        setError(response.error);
+        return;
+      }
       const assistantMessage: ChatMessage = {
         id: crypto.randomUUID(),
         role: "assistant",
@@ -78,11 +81,7 @@ export function ChatInterface({
       };
       onUpdateMessages(activeSession.id, [...nextMessages, assistantMessage]);
     } catch (caught) {
-      setError(
-        caught instanceof ChatApiError
-          ? caught.message
-          : "An unexpected error occurred while contacting the agent.",
-      );
+      setError(String(caught));
     } finally {
       setLoading(false);
     }
@@ -220,7 +219,7 @@ export function ChatInterface({
                   }`}>
                     {message.role === "assistant" ? (
                       <>
-                        {message.mode && <div className="mb-2 text-[10px] uppercase tracking-wider text-[#d7ba70]">{message.mode === "mock" ? "Deterministic demo" : "LLM assisted"} · Synthetic evidence</div>}
+                        {message.mode && <div className="mb-2 text-[10px] uppercase tracking-wider text-[#d7ba70]">LLM assisted</div>}
                         <div className="markdown"><ReactMarkdown>{message.content}</ReactMarkdown></div>
                         {message.trace && (
                           <details className="mt-4 border-t border-white/[0.08] pt-3 text-xs text-white/45">
