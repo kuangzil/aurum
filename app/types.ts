@@ -25,7 +25,7 @@ export interface ChatMessage {
   createdAt: string;
   trace?: AgentTraceEvent[];
   status?: "queued" | "running" | "waiting_review" | "blocked" | "completed";
-  mode?: "mock" | "openai";
+  mode?: "openai";
 }
 
 export interface ResearchSession {

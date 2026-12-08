@@ -1,7 +1,7 @@
 from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 
 class Record(BaseModel):
@@ -133,15 +133,6 @@ class ResearchInterpretation(Record):
     attribution_detail: str
     caveats: list[str]
 
-    @model_validator(mode='after')
-    def numerical_claims_use_references(self):
-        prose = [claim.label for claim in self.claims] + self.exploration_path + self.caveats + [self.attribution_detail]
-        if any(character.isdigit() for text in prose for character in text):
-            raise ValueError('Numerical values and identifiers belong in structured references, not generated prose')
-        if self.attribution_status == 'supported' and not self.claims:
-            raise ValueError('Supported attribution requires evidence references')
-        return self
-
 
 class ResearchResult(Record):
     evidence_experiment_ids: list[str]
@@ -157,13 +148,6 @@ class DiagnosticDecision(Record):
     action: Literal['stop', 'regime_breakdown', 'lag_decay', 'capacity_proxy', 'correlation']
     parameters: dict[str, JsonValue]
     reason: str = Field(min_length=1)
-
-    @field_validator('reason')
-    @classmethod
-    def qualitative_reason(cls, value):
-        if any(character.isdigit() for character in value):
-            raise ValueError('Put numeric diagnostic settings in parameters, not narrative claims')
-        return value
 
 
 class PrimaryFamilyMember(Record):

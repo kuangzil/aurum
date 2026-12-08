@@ -23,29 +23,6 @@ function createSession(title = "New gold research"): ResearchSession {
   };
 }
 
-function initialSessions(): ResearchSession[] {
-  const first = createSession("XAU/USD volatility brief");
-  const second = createSession("Macro catalyst scan");
-  const now = Date.now();
-  first.updatedAt = new Date(now - 1000 * 60 * 18).toISOString();
-  second.updatedAt = new Date(now - 1000 * 60 * 55).toISOString();
-  first.messages = [
-    {
-      id: crypto.randomUUID(),
-      role: "user",
-      content: "Analyze gold volatility this week",
-      createdAt: new Date(now - 1000 * 60 * 18).toISOString(),
-    },
-    {
-      id: crypto.randomUUID(),
-      role: "assistant",
-      content: "### Demo volatility brief\n\nSynthetic data indicates an elevated but balanced volatility regime. Validate with live market feeds before drawing conclusions.",
-      createdAt: new Date(now - 1000 * 60 * 17).toISOString(),
-    },
-  ];
-  return [first, second];
-}
-
 const mobileNavigation: Array<{ id: View; label: string; icon: typeof LayoutDashboard }> = [
   { id: "dashboard", label: "Home", icon: LayoutDashboard },
   { id: "chat", label: "Chat", icon: Bot },
@@ -62,18 +39,11 @@ export default function Home() {
 
   useEffect(() => {
     queueMicrotask(() => {
-      try {
-        const stored = localStorage.getItem(STORAGE_KEY);
-        const loaded = stored ? (JSON.parse(stored) as ResearchSession[]) : initialSessions();
-        setSessions(loaded);
-        setActiveSessionId(loaded[0]?.id ?? null);
-      } catch {
-        const loaded = initialSessions();
-        setSessions(loaded);
-        setActiveSessionId(loaded[0]?.id ?? null);
-      } finally {
-        setHydrated(true);
-      }
+      const stored = localStorage.getItem(STORAGE_KEY);
+      const loaded: ResearchSession[] = stored === null ? [] : JSON.parse(stored);
+      setSessions(loaded);
+      setActiveSessionId(loaded.length ? loaded[0].id : null);
+      setHydrated(true);
     });
   }, []);
 
@@ -135,7 +105,7 @@ export default function Home() {
           </div>
           <div className="hidden text-xs text-white/35 lg:block">Research workspace / {activeView}</div>
           <div className="flex items-center gap-3">
-            <span className="hidden text-xs text-white/35 sm:inline">Synthetic market mode</span>
+            <span className="hidden text-xs text-white/35 sm:inline">Research workspace</span>
             <div className="flex size-8 items-center justify-center rounded-full border border-[#d1ad62]/20 bg-[#d1ad62]/10 text-xs font-medium text-[#dbc174]">AR</div>
           </div>
         </header>

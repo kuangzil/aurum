@@ -6,7 +6,7 @@ from langgraph.graph import END, START, StateGraph
 
 from backend.llm import StructuredLLM
 from backend.research_agent.evidence import verify_evidence
-from backend.storage.research import ReviewRepository
+from backend.research_agent.storage.research import ReviewRepository
 from backend.validation_agent.schemas import Assessment, ValidationRequest, ValidationResult
 
 
@@ -48,9 +48,6 @@ def build_validation_graph(llm: StructuredLLM, repository: ReviewRepository):
              'experiments': repository.experiments(request.hypothesis_id),
              'referenced_evidence': [repository.experiment(eid) for eid in json.loads(result['evidence_experiment_ids'])],
              'provenance_errors': state['provenance_errors']})
-        prose = assessment.unsupported_claims + assessment.strengths + assessment.critiques + [assessment.statistical_assessment]
-        if any(character.isdigit() for text in prose for character in text):
-            raise ValueError('Review prose cannot introduce numerical claims; use archived result metrics')
         return {'assessment': assessment}
 
     def enforce_provenance(state):

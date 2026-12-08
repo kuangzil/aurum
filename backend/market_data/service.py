@@ -2,7 +2,7 @@ import asyncio
 
 from backend.market_data.provider import GoldAPIProvider
 from backend.market_data.repository import GoldRepository
-from backend.storage.sqlite import utc_now
+from backend.research_agent.storage.sqlite import utc_now
 from backend.trace import logger
 
 

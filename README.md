@@ -4,13 +4,28 @@ Aurum keeps its existing quantitative research dashboard, sidebar, navigation, a
 
 ## Quick start
 
+For uv, `pyproject.toml` declares the Python dependencies and `uv.lock` pins their
+resolved versions. From the repository root, install into `.venv` and run each
+service in a separate terminal:
+
+```bash
+uv sync --locked
+uv run --locked python -m uvicorn backend.validation_agent.service:create_app --factory --host 127.0.0.1 --port 8001
+uv run --locked python -m uvicorn backend.api.main:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+Complete the environment configuration and model provisioning below before
+starting the services. With uv, replace `backend/.venv/bin/python` in the commands
+below with `uv run --locked python`. After editing dependencies in
+`pyproject.toml`, run `uv lock` to update the lockfile.
+
 Requirements: Python **3.11+**, Node.js compatible with the installed Next.js version, and npm. Run all commands below from the repository root. Research planning and assessment require a configured OpenAI-compatible provider. No mock model or synthetic research tool is available in the production path. Until a quantitative engine is registered, chat records an explicit blocked run without executing experiments. Semantic memory uses a real local embedding model; download its weights once before starting the Research API. The separate gold ingestion job calls the public price API.
 
 ```bash
 npm install
 python3.11 -m venv backend/.venv
 source backend/.venv/bin/activate
-python -m pip install -r backend/requirements-dev.txt
+python -m pip install -r backend/requirements.txt
 cp backend/.env.example backend/.env
 cp .env.example .env.local
 ```
@@ -19,18 +34,19 @@ Use an installed newer Python instead of `python3.11` if needed. Alternatively, 
 
 ```bash
 uv venv --python 3.11 backend/.venv
-uv pip install --python backend/.venv/bin/python -r backend/requirements-dev.txt
+uv pip install --python backend/.venv/bin/python -r backend/requirements.txt
 ```
 
-Provision the embedding model once (internet required; weights stay in the Hugging Face cache outside Git):
+Provision the bi-encoder and cross-encoder models once (internet required; weights stay in the Hugging Face cache outside Git):
 
 ```bash
 backend/.venv/bin/python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
+backend/.venv/bin/python -c "from sentence_transformers import CrossEncoder; CrossEncoder('cross-encoder/mmarco-mMiniLMv2-L12-H384-v1')"
 ```
 
-After setup, embeddings run locally on CPU with `local_files_only=True`. `MEMORY_EMBEDDING_MODEL` can also name a provisioned local model directory. If weights or Chroma are unavailable, SQLite messages remain durable, semantic retrieval reports a miss, and bounded recent history still works. Errors are logged and failed indexing can be retried; there is no silent fake embedding fallback. `MEMORY_EMBEDDING_ADAPTER=fake` is an explicit test-only token-hashing adapter, independent of the configured LLM provider.
+After setup, both models run locally on CPU with `local_files_only=True`. `MEMORY_EMBEDDING_MODEL` can also name a provisioned local model directory. Embedding and Chroma failures propagate to the caller. SQLite retains saved messages; retrieval does not continue with substitute context.
 
-Before starting Validation, configure `OPENAI_API_KEY` and `OPENAI_MODEL` in `backend/.env`. A quantitative engine and explicit `RESEARCH_*` settings are also required for experimental execution; without an engine, Research returns a persisted blocked run.
+Before starting the Python services or CLI jobs, configure `OPENAI_API_KEY` and `OPENAI_MODEL` in `backend/.env`. A quantitative engine and explicit `RESEARCH_*` settings are also required for experimental execution; without an engine, Research returns a persisted blocked run.
 
 Start these three processes in separate terminals, from the repository root:
 
@@ -68,15 +84,18 @@ Application schemas are Pydantic models; the A2A 1.0 wire models are SDK Protobu
 Main files:
 
 - `backend/research_agent/`: research graph, quantitative integration contract, evidence checks, reports and schemas.
+- `backend/research_agent/skill_engine/`: [approved procedural skills](./backend/research_agent/skill_engine/README.md), staged retrieval and candidate generation from successful research.
+- `backend/research_agent/context_build_up/`: context node and sequential BM25 → bi-encoder → cross-encoder retrieval.
+- `backend/research_agent/execution_loop/`: bounded ReAct decisions in `react.py` and registered tool execution in `actions.py`; the graph binds these functions to its existing nodes.
 - `backend/validation_agent/`: independent review graph, schema, A2A server.
 - `backend/a2a_transport/client.py`: official discovery/client, bounded timeout, structured response validation.
 - `backend/api/main.py`: JSON API and optional live NDJSON progress stream.
-- `backend/llm.py`: OpenAI-compatible structured JSON adapter; test doubles live only in backend/tests/.
-- `backend/storage/`: SQLite message repository, local embedding adapters, persistent Chroma, semantic cache, retrieval and reconciliation.
+- `backend/llm.py`: OpenAI-compatible structured JSON adapter; native HTTP and schema errors propagate to the caller.
+- `backend/research_agent/storage/`: SQLite message repository, local embedding adapters, persistent Chroma, semantic cache, retrieval and reconciliation.
 - `backend/market_data/`: validated HTTP provider, immutable hourly observations, ingestion service and CLI.
-- `backend/mcp/`: standalone web scraping MCP server and client; [usage and limits](./backend/mcp/README.md). Not yet connected to the research graph.
-- `backend/mcp/tools/`: one package per MCP tool, containing its client, server, schemas and helper scripts.
-- `backend/skills/`: one Skill folder per capability; [web-scraping](./backend/skills/web-scraping/SKILL.md) maps to `scrape_webpage` and is advertised in its MCP metadata.
+- `backend/research_agent/mcp/`: standalone web scraping MCP server and client; [usage and limits](./backend/research_agent/mcp/README.md). Not yet connected to the research graph.
+- `backend/research_agent/mcp/tools/`: one package per MCP tool, containing its client, server, schemas and helper scripts.
+- `backend/research_agent/skills/`: one Skill folder per capability; [web-scraping](./backend/research_agent/skills/web-scraping/SKILL.md) maps to `scrape_webpage` and is advertised in its MCP metadata.
 - `app/api/chat/route.ts`, `lib/chat-api.ts`, `components/ChatInterface.tsx`, `app/types.ts`: minimal frontend integration.
 
 ## Web scraping MCP tool
@@ -87,11 +106,11 @@ title, body text, links, source URL, and retrieval timestamp. Results are labele
 
 ```bash
 # Starts a local MCP stdio subprocess, invokes the tool, then closes it.
-backend/.venv/bin/python -m backend.mcp.tools.web_scraping.client https://example.com
+backend/.venv/bin/python -m backend.research_agent.mcp.tools.web_scraping.client https://example.com
 ```
 
-See [MCP instructions](./backend/mcp/README.md) for dependency installation,
-Streamable HTTP hosting, Python usage, and tests. The existing chat workflow does
+See [MCP instructions](./backend/research_agent/mcp/README.md) for dependency installation,
+Streamable HTTP hosting and Python usage. The existing chat workflow does
 not automatically invoke this tool.
 
 ## Configuration
@@ -101,9 +120,9 @@ Python loads `backend/.env`; environment variables take precedence. Next.js read
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `LLM_MODE` | `openai` | Only the configured provider is supported in production. |
-| `OPENAI_API_KEY` | empty | Required for `openai` mode; server-side only. |
+| `OPENAI_API_KEY` | required | Required for `openai` mode; server-side only. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Provider base URL, including `/v1` where applicable. |
-| `OPENAI_MODEL` | empty | Your provider's model ID; required for `openai` mode. |
+| `OPENAI_MODEL` | required | Your provider's model ID; required for `openai` mode. |
 | `LLM_TIMEOUT_SECONDS` | `30` | Per-provider request timeout, up to 60 seconds. |
 | `VALIDATION_AGENT_URL` | `http://127.0.0.1:8001` | Discovery URL and the validator's advertised origin. Match its actual port. |
 | `A2A_TIMEOUT_SECONDS` | `45` | Combined discovery/messaging deadline, up to 70 seconds. |
@@ -114,20 +133,16 @@ Python loads `backend/.env`; environment variables take precedence. Next.js read
 | `RESEARCH_API_URL` | `http://127.0.0.1:8000` | Next.js server-only proxy target. |
 | `SQLITE_PATH` | `backend/data/aurum.sqlite3` | Authoritative conversations, market observations, research evidence and reviews. |
 | `CHROMA_PATH` | `backend/data/chroma` | Rebuildable persistent conversation vectors. |
-| `MEMORY_EMBEDDING_ADAPTER` | `sentence_transformers` | Real local embeddings; `fake` is explicitly for offline tests. |
 | `MEMORY_EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Provisioned model name or local path. |
-| `MEMORY_TOP_K` | `5` | Maximum semantic messages per query. |
-| `MEMORY_SIMILARITY_THRESHOLD` | `0.45` | Minimum cosine similarity for Chroma results. |
+| `MEMORY_RERANKER_MODEL` | `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` | Provisioned cross-encoder model name or local path. |
 | `MEMORY_CACHE_SIMILARITY_THRESHOLD` | `0.92` | Minimum cosine similarity for semantic cache matches. |
 | `MEMORY_CACHE_MAX_ENTRIES` | `128` | Global per-process LRU bound, with session isolation. |
 | `MEMORY_MAX_CONTEXT_CHARS` | `6000` | Combined semantic and chronological context budget. |
-| `MEMORY_RECENT_MESSAGES` | `4` | Recent session messages, separate from semantic retrieval. Set `0` to disable. |
 | `GOLD_STALE_AFTER_SECONDS` | `7200` | Max quote/fetch age for freshness; checked on every read. |
-| `GOLD_HTTP_TIMEOUT_SECONDS` | `10` | Per-attempt provider HTTP timeout. |
-| `GOLD_HTTP_ATTEMPTS` | `3` | Bounded attempts with 1s/2s backoff on transient errors. |
+| `GOLD_HTTP_TIMEOUT_SECONDS` | `10` | Single-request provider HTTP timeout. |
 | `INTERNAL_JOB_TOKEN` | empty | Server-only bearer token; empty disables HTTP sync. |
 
-To use an LLM, set `LLM_MODE=openai`, `OPENAI_API_KEY`, and `OPENAI_MODEL` in `backend/.env`, then restart both Python services. The adapter calls `/chat/completions` with `response_format: {"type":"json_object"}` and validates the result with Pydantic. The chosen endpoint/model must support JSON mode. Provider errors produce explicit failures; they never silently switch to fixtures. The live-provider path is tested with deterministic HTTP responses; no paid provider calls are required by the tests.
+To use an LLM, set `LLM_MODE=openai`, `OPENAI_API_KEY`, and `OPENAI_MODEL` in `backend/.env`, then restart both Python services. The adapter calls `/chat/completions` with `response_format: {"type":"json_object"}` and validates the result with Pydantic. The chosen endpoint/model must support JSON mode. Native provider errors propagate without retries or replacement results.
 
 ## Evidence and scope
 
@@ -135,17 +150,25 @@ The production research path contains no synthetic experiments. The quantitative
 
 The Agent orchestration, persistence and A2A boundary are implemented. Two distinct hypotheses are frozen before either primary experiment, both primary sequences precede family-wide correction, and optional diagnostic selections use the existing structured model interface. Python enforces action schemas and budgets. Independent validation retrieves archived evidence and cannot override mandatory provenance failures.
 
-See [the quantitative integration contract](./docs/quantitative-workflow.md) for required engine interfaces, output paths, workflow continuation and limits. Test-only engines exercise orchestration; they do not establish mathematical correctness or empirical performance.
+See [the quantitative integration contract](./docs/quantitative-workflow.md) for required engine interfaces, output paths, workflow continuation and limits.
 
 ## Persistent context
 
 The research graph pre-registers two hypotheses, executes their primary family, then processes bounded diagnostics and independent reviews. See the architecture and quantitative workflow documents for the full graph.
 
-`context_build_up` retries pending indexing and embeds the query. It first checks a session-scoped application semantic cache for an exact or sufficiently similar query. A hit avoids another Chroma search. A miss searches `aurum_conversation_memory` with a mandatory session filter, applies the relevance threshold, and resolves IDs back to authoritative SQLite text. SQLite checks session ownership again. Useful matches enter the cache; no relevant match yields empty semantic context. Recent chronological history is supplied separately. Both share a strict character budget, which also bounds token usage; this is not model-specific tokenizer accounting.
+`backend/research_agent/context_build_up/` contains the graph node and the retrieval stages:
 
-The application cache stores query embeddings and message references, **not LLM Transformer KV tensors or final answers**. LRU evict entries, and changes to the session's message/index revision invalidate cached context (including changes written by another process). Consequently, cache reuse is conservative and a new completed turn normally invalidates earlier entries. Cache hits only avoid conversation retrieval; they do not skip the configured research workflow. Trace stages are `context_cache_hit`, `context_cache_miss`, `context_rag_hit`, `context_rag_miss`, and `context_build_complete` within the existing JSON/NDJSON event schema.
+- `node.py`: builds and persists the run's context before `intent`.
+- `bm25.py`: reads the current session's full SQLite history and ranks lexical matches with SQLite FTS5 BM25, returning at most 50. English words and individual Chinese characters are lexical terms.
+- `bi_encoder.py`: restricts cosine search in Chroma to those BM25 candidate IDs, returning at most 20.
+- `cross_encoder.py`: scores only those 20 query/message pairs and returns at most five.
+- `retrieval.py`: runs the three stages in sequence and reports their actual counts.
 
-Planning receives explicitly labeled prior conversation and external observations. Configured LLM planning receives the bounded context. Final replies identify referenced messages. Price/current/latest/now questions conservatively bypass conversation retrieval. Every graph run reads market data separately; market snapshots never enter the context cache. Price responses identify the source quote timestamp, fetch timestamp, age and stale status. A stale or absent record never becomes a fabricated current price.
+The existing memory cache is checked first. A hit avoids the three-stage retrieval. A miss searches all history for the current session, excluding the incoming message. There is no parallel recall, score fusion, or additional recent-history block. Each stored message is currently one chunk; message IDs remain the source references. Fewer lexical matches produce fewer results. No lexical matches produce empty historical context. The existing character budget can truncate rendered context.
+
+The cache implementation and lifecycle remain in `backend/research_agent/storage/`. Query embeddings used for semantic cache lookup do not rank history until the cache misses. Retrieval does not create new conversation messages. The service saves the actual user question and final assistant reply to SQLite and indexes those exact two rows in Chroma. Older pending BM25 candidates are indexed before vector ranking. The two databases do not share a transaction: indexing errors propagate, while the saved SQLite messages remain durable and can be reindexed through the existing CLI.
+
+Historical context remains explicitly unverified. Current market observations are read separately and are never replaced by historical conversation. Trace stages include `context_bm25`, `context_bi_encoder`, and `context_cross_encoder`, showing the 50 → 20 → 5 candidate funnel. Model and database errors propagate without substitute rankings. Both model weights must be provisioned before use; chat requests do not download them.
 
 SQLite uses foreign keys, WAL, a 10-second busy timeout, parameterized queries and short-lived connections. Its tables are:
 
@@ -160,10 +183,10 @@ Messages have immutable UUIDs, and repository writes/upserts with the same ID ar
 Inspect authoritative history or retry indexing from the repository root:
 
 ```bash
-backend/.venv/bin/python -m backend.storage history --session-id demo-gold --limit 20
-backend/.venv/bin/python -m backend.storage reconcile --limit 1000
+backend/.venv/bin/python -m backend.research_agent.storage history --session-id demo-gold --limit 20
+backend/.venv/bin/python -m backend.research_agent.storage reconcile --limit 1000
 # Rebuild after losing the vector directory, or changing to a new empty CHROMA_PATH:
-backend/.venv/bin/python -m backend.storage reconcile --reindex --limit 1000
+backend/.venv/bin/python -m backend.research_agent.storage reconcile --reindex --limit 1000
 ```
 
 The reconcile command exits `1` when pending records remain; rerun without `--reindex` to continue a larger batch. A model change requires a new empty Chroma directory plus reindexing; mixed model collections are rejected.
@@ -197,7 +220,7 @@ curl -s -X POST http://127.0.0.1:8000/internal/jobs/sync-gold-price \
   -H "Authorization: Bearer $INTERNAL_JOB_TOKEN"
 ```
 
-An unset token yields `404`, a missing/wrong bearer token yields `401`, and a provider failure yields `502`. Never use a `NEXT_PUBLIC_` variable for this token or put it in browser code. The CLI does not require the HTTP token.
+An unset token yields `404`, a missing/wrong bearer token yields `401`, and a provider failure propagates as a server error. Never use a `NEXT_PUBLIC_` variable for this token or put it in browser code. The CLI does not require the HTTP token.
 
 For this local MVP, use one Research API process with persistent local disk. SQLite supports concurrent readers and serialized writers, including the separate ingestion job. Embedded Chroma is intended for local persistence, not shared network filesystems or uncoordinated multi-worker vector writes. Back up SQLite consistently (including WAL state) and retain or rebuild Chroma. Runtime databases, model weights and env files are ignored by Git. User authentication, session ownership enforcement at the HTTP boundary, retention/deletion, encryption, distributed scheduling and historical backfill remain deployment work. Session filtering prevents retrieval mixing; a client-supplied session ID is not an authentication credential. Freshness is an explicit age threshold, not a market-hours calendar. The model truncates long embedding inputs to its token window, while SQLite preserves full text.
 
@@ -211,7 +234,7 @@ The existing chat submission remains:
 
 Responses include `round_id`, `reply`, workflow `status`, `mode`, `plan`, registered hypothesis records in `research`, persisted reviews in `validation`, and `trace`. Conversation and spot-observation fields remain available. Status is `queued`, `running`, `blocked`, `waiting_review` or `completed`; completed does not imply a validated hypothesis. The existing NDJSON stream remains progress events followed by one result or error.
 
-An unavailable/invalid A2A peer leaves the run at `waiting_review` with `next_node=validate`. It is not a statistical rejection. Errors persist the run as `blocked` and remain visible. Resumption is explicit through `/chat` with the original `session_id`, `round_id`, a message, and `retry_failed: true` for a blocked run. Waiting review does not require `retry_failed`. There are no automatic retries. The Next.js proxy forwards these optional fields; no resume UI was added.
+An unavailable or invalid A2A peer aborts the request. The run persists as `blocked` at its current node, and the native error propagates. Resumption is explicit through `/chat` with the original `session_id`, `round_id`, a message, and `retry_failed: true` for a blocked run. Waiting review does not require `retry_failed`. There are no automatic retries. The Next.js proxy forwards these optional fields; no resume UI was added.
 
 The Python API accepts an optional `request_id` to deduplicate the same submission. Reuse with a different session or question fails. Experiment run keys deduplicate completed computation and reviews are unique per result version. Research/LLM failures produce HTTP errors or an error event on an open stream. Next.js retains its existing request timeout; long-running engines must fit it or be invoked directly through the Python service.
 
@@ -252,22 +275,15 @@ research   completed          All hypothesis branches finalized
 
 All A2A events carry the same outgoing `message_id`. The research service logs these structured trace events; the validator's Uvicorn access log confirms the network request to `/a2a/jsonrpc`.
 
-## Verification
+## Static checks
 
 ```bash
-# Unit tests plus real HTTP integration between separate subprocesses
-backend/.venv/bin/python -m pytest -q
-# Frontend stream parsing, Unicode chunk boundaries, errors and JSON compatibility
-node --test lib/chat-api.test.mjs
 npm run lint
 npx tsc --noEmit
 npm run build
-# Adds a temporary production Next.js server; tests both JSON and streamed responses,
-# malformed frontend inputs, validator outage, and research API outage.
-backend/.venv/bin/python -m pytest -q --e2e
 ```
 
-Tests use deterministic LLM outputs, injected fake embeddings, actual temporary SQLite/Chroma directories, mocked gold HTTP responses and ephemeral loopback ports; all subprocesses are cleaned up. Restart tests launch separate interpreter processes. No test needs paid APIs, downloaded model weights, or live internet. The normal pytest command skips the production frontend test unless `--e2e` is supplied. Integration requires permission to bind local ports. The production build fetches the existing Geist fonts, so it needs access to Google Fonts. Python 3.14 can show third-party LangSmith/Chroma deprecation warnings; they do not affect test results.
+The repository has no automated test suite or test-only fixtures. The production build requires access to Google Fonts for the existing Geist fonts.
 
 Protocol and API references used: [official A2A SDK](https://github.com/a2aproject/a2a-python), [A2A 1.0 migration/API guide](https://a2aproject.github.io/a2a-python/docs/migrations/v1_0/), [LangGraph StateGraph](https://reference.langchain.com/python/langgraph/graph/state/StateGraph), and [OpenAI JSON output documentation](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=chat). Next.js implementation follows the guides installed in `node_modules/next/dist/docs/`.
 
@@ -275,10 +291,8 @@ Protocol and API references used: [official A2A SDK](https://github.com/a2aproje
 
 Before the existing SemanticCache, MemoryService now checks a bounded, process-local working set per session. `MEMORY_WORKING_MAX_SESSIONS=128`, `MEMORY_WORKING_MAX_MESSAGES=20`, and `MEMORY_WORKING_MAX_CHARS=12000` configure it. Original SQLite IDs, text, role, timestamp, insertion order and retrieval source are retained. Oversized/incomplete sets are discarded; a hit must fit the final context budget without truncating evidence.
 
-The first supported coverage rule is deliberately narrow: English ordinal risk questions such as “What risks does the third strategy have?” and Chinese “第三个策略有什么风险？”. Reuse requires a unique explicitly numbered list and a concrete risk explanation on the referenced item. Retrieval rank is never treated as strategy numbering. Unknown or ambiguous references, new topics/documents/time ranges, changed source text or reordered generated lists fall back to retrieval. Recognized ordinal questions without coverage bypass SemanticCache as well. Broader follow-up wording currently falls back conservatively; no routing LLM call is added.
+The first supported coverage rule is deliberately narrow: English ordinal risk questions such as “What risks does the third strategy have?” and Chinese “第三个策略有什么风险？”. Reuse requires a unique explicitly numbered list and a concrete risk explanation on the referenced item. Retrieval rank is never treated as strategy numbering. Unknown or ambiguous references, new topics/documents/time ranges, changed source text or reordered generated lists do not reuse the working set. A working-memory miss proceeds to the existing semantic cache and then the three retrieval stages. Broader follow-up wording also uses retrieval; no routing LLM call is added.
 
 Working memory compares the message-count/row-ID portion of the revision and rechecks every source against SQLite; indexing-status-only changes do not invalidate unchanged raw context. SemanticCache retains its original full revision, LRU and locking behavior. At successful turn completion, a single SQLite statement verifies that only the expected user/assistant writes advanced the session before advancing the working revision. Neither in-memory layer expires entries by elapsed time; capacity/LRU, revisions, explicit invalidation and process restart bound their lifetime. Original evidence stays labeled unverified conversation context.
 
-Each request emits a `memory_route` trace with `retrieval_skipped`, `retrieval_latency_ms`, and `context_message_count`. Normal routes are `working_memory`, `exact_cache`, `semantic_cache`, and `chroma`. Freshness-sensitive market questions use the explicit `market_data` bypass and return no historical conversation context. Miss logs include reasons such as `message_revision_changed`, `missing_or_ambiguous_ordinal`, `missing_risk_evidence`, `authoritative_message_changed`, and `context_budget_insufficient`. `MemoryService.statistics()` returns process-local working/exact/semantic hit counts, actual Chroma calls and retrieval skips. It is an inspection method, not a new public endpoint.
-
-`backend/tests/test_memory_router.py` exercises actual two-turn `run_research` calls: the working-memory path makes one Chroma call, versus two with L1 cleared between the same turns. Tests also cover missing risk evidence, wrong ordinal, session isolation, revision changes, source tampering, concurrent writes, response reordering and bounded context. Further coverage rules should use explicit item-to-source mappings rather than relaxing the current grammar or relying on query similarity alone.
+Each request emits a `memory_route` trace with `retrieval_skipped`, `retrieval_latency_ms`, and `context_message_count`. Normal routes are `working_memory`, `exact_cache`, `semantic_cache`, and `hybrid_rag`. Market observations are supplied separately from historical context. Miss logs include reasons such as `message_revision_changed`, `missing_or_ambiguous_ordinal`, `missing_risk_evidence`, `authoritative_message_changed`, and `context_budget_insufficient`. `MemoryService.statistics()` returns process-local working/exact/semantic hit counts, actual Chroma calls and retrieval skips. It is an inspection method, not a new public endpoint.

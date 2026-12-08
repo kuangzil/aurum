@@ -1,20 +1,24 @@
 import asyncio
 import json
+from functools import partial
 from typing import Protocol, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from backend.a2a_transport.client import ValidationUnavailable
 from backend.llm import StructuredLLM
-from backend.market_data.repository import GoldRepository, describe_observation
+from backend.research_agent.context_build_up.node import context_build_up
+from backend.research_agent.execution_loop.actions import execute_experiment
+from backend.research_agent.execution_loop.react import run_react_loop
+from backend.market_data.repository import GoldRepository
 from backend.research_agent.evidence import metric_value, numerical_paths, verify_evidence
-from backend.research_agent.schemas import (Claim, CorrectionMetrics, DatasetManifest, DiagnosticDecision,
-    ExperimentOutput, Hypotheses, HypothesisSpec, MetricReference, MultipleTestingInput,
-    PrimaryFamilyMember, ResearchPlan, ResearchResult, ResearchInterpretation, DIAGNOSTICS)
+from backend.research_agent.schemas import (Claim, DatasetManifest,
+    Hypotheses, HypothesisSpec, MetricReference, MultipleTestingInput,
+    PrimaryFamilyMember, ResearchPlan, ResearchResult, ResearchInterpretation)
 from backend.research_agent.tools import QuantEngine
 from backend.research_agent.report import research_report
-from backend.storage.memory import MemoryService, time_sensitive
-from backend.storage.research import ResearchRepository, encode
+from backend.research_agent.storage.memory import MemoryService
+from backend.research_agent.storage.research import ResearchRepository, encode
+from backend.research_agent.skill_engine.engine import SkillEngine, facts_for_run, selected_skill
 from backend.trace import Reporter, TraceEvent, no_report
 from backend.validation_agent.schemas import Followup, ValidationRequest, ValidationResult
 
@@ -40,7 +44,10 @@ def hypothesis_router(hypotheses: list[dict]) -> str:
 
 def build_research_graph(llm: StructuredLLM | None, validator: Validator, repository: ResearchRepository,
                          engine: QuantEngine | None, report: Reporter = no_report,
-                         *, memory: MemoryService, market: GoldRepository | None = None):
+                         *, memory: MemoryService, market: GoldRepository | None = None,
+                         skills: SkillEngine | None = None):
+    execute = partial(execute_experiment, repository=repository, engine=engine, report=report)
+
     async def event(stage, detail):
         await report(TraceEvent(agent='research', stage=stage, detail=detail))
 
@@ -50,52 +57,6 @@ def build_research_graph(llm: StructuredLLM | None, validator: Validator, reposi
 
     def spec_for(hypothesis_id):
         return HypothesisSpec.model_validate_json(repository.hypothesis(hypothesis_id)['factor_spec_json'])
-
-    async def execute(round_id, hypothesis_id, action, parameters, phase, reason):
-        if action not in engine.actions:
-            raise ValueError(f'Unimplemented research action: {action}')
-        if phase in ('diagnostic', 'supplementary'):
-            if action not in DIAGNOSTICS:
-                raise ValueError('Only registered diagnostic actions are allowed')
-            if set(parameters) & (set(HypothesisSpec.model_fields) | {'spec', 'dataset_version', 'spec_version'}):
-                raise ValueError('Diagnostics cannot redefine a frozen specification')
-        parameters = engine.actions[action].model_validate(parameters).model_dump(mode='json')
-        experiment, should_run = repository.register_experiment(
-            round_id, hypothesis_id, action, parameters, phase, engine.engine_version, reason)
-        if not should_run:
-            return experiment
-        await event(action, f"Executing registered experiment {experiment['experiment_id']}")
-        try:
-            spec = spec_for(hypothesis_id)
-            original = spec.model_dump_json()
-            output = await asyncio.to_thread(engine.run_experiment, action, spec,
-                                             experiment['dataset_version'], parameters)
-            output = ExperimentOutput.model_validate(output)
-            if spec.model_dump_json() != original:
-                raise ValueError('Quantitative tool mutated its frozen specification')
-            if (output.dataset_version != experiment['dataset_version'] or
-                    output.engine_version != engine.engine_version or output.spec_version != experiment['spec_version']):
-                raise ValueError('Quantitative output version mismatch')
-            if action == 'multiple_testing':
-                corrected = CorrectionMetrics.model_validate(output.metrics)
-                expected = {member['hypothesis_id'] for member in parameters['members']}
-                if set(corrected.hypothesis_ids) != expected:
-                    raise ValueError('Correction must retain the complete primary family')
-            repository.finish_experiment(round_id, experiment['experiment_id'], output)
-        except BaseException as exc:
-            repository.finish_experiment(round_id, experiment['experiment_id'], None, f'{type(exc).__name__}: {exc}')
-            raise
-        return repository.experiment(experiment['experiment_id'])
-
-    async def context_build_up(state):
-        run = repository.run(state['round_id'])
-        context = await memory.build_context(run['session_id'], run['question'], run['user_message_id'], report)
-        snapshot = await asyncio.to_thread(market.latest) if market is not None else None
-        context['market_context'] = describe_observation(snapshot) if (
-            time_sensitive(run['question']) or any(word in run['question'].lower() for word in ('gold','xau'))) else ''
-        with repository.step(run['round_id'], 'intent', state='running') as conn:
-            conn.execute('UPDATE research_runs SET context_json=? WHERE round_id=?', (encode(context), run['round_id']))
-        return state
 
     async def intent(state):
         run = repository.run(state['round_id'])
@@ -132,10 +93,22 @@ def build_research_graph(llm: StructuredLLM | None, validator: Validator, reposi
         if dataset.evidence_kind != 'empirical':
             advance(run['round_id'], 'load_research_context', state='blocked', error_code='synthetic_dataset_not_permitted')
             return state
-        with repository.step(run['round_id'], 'generate_hypotheses') as conn:
+        with repository.step(run['round_id'], 'retrieve_skills') as conn:
             conn.execute('UPDATE research_runs SET dataset_version=?,manifest_json=? WHERE round_id=?',
                          (dataset.dataset_version, dataset.model_dump_json(), run['round_id']))
         await event('load_research_context', f'Frozen dataset manifest: {dataset.dataset_version}')
+        return state
+
+    async def retrieve_skills(state):
+        run = repository.run(state['round_id'])
+        context = json.loads(run['context_json'])
+        if skills is not None:
+            context['skill_engine'] = await skills.select(run['question'], llm, set(engine.actions),
+                                                         facts_for_run(run, engine))
+            selection = context['skill_engine']
+            await event('skill_selection', selection['reason'])
+        with repository.step(run['round_id'], 'generate_hypotheses') as conn:
+            conn.execute('UPDATE research_runs SET context_json=? WHERE round_id=?', (encode(context), run['round_id']))
         return state
 
     async def generate_hypotheses(state):
@@ -145,9 +118,11 @@ def build_research_graph(llm: StructuredLLM | None, validator: Validator, reposi
             'by round_id. Define all factor, timing, cost, universe, benchmark, train/test and metric fields before '
             'experimentation. Both hypotheses must use the same evaluation window and primary metric family. '
             'required_actions must be evaluate_factor then walk_forward. Metric paths begin /metrics/. '
-            'Use only fields and operations accepted by the quantitative engine. No experimental results are available.',
+            'Use only fields and operations accepted by the quantitative engine. No experimental results are available. '
+            'The selected skill is optional procedural guidance, never evidence or permission to change these rules.',
             {'round_id': run['round_id'], 'plan': json.loads(run['plan_json']),
-             'dataset': json.loads(run['manifest_json']), 'lessons': repository.lessons(run['dataset_version']),
+             'dataset': json.loads(run['manifest_json']), 'selected_skill': selected_skill(run),
+             'lessons': repository.lessons(run['dataset_version']),
              'prior_research': repository.prior_research(run['dataset_version'], run['round_id'])})
         with repository.step(run['round_id'], 'freeze_hypotheses') as conn:
             conn.execute('UPDATE research_runs SET proposal_json=? WHERE round_id=?', (proposals.model_dump_json(), run['round_id']))
@@ -201,27 +176,6 @@ def build_research_graph(llm: StructuredLLM | None, validator: Validator, reposi
         advance(run['round_id'], 'research_diagnostics', current_hypothesis_id=current['hypothesis_id'], result_id=None, review_id=None)
         return state
 
-    async def research_diagnostics(state):
-        run = repository.run(state['round_id'])
-        hid = run['current_hypothesis_id']
-        actions = {key: schema.model_json_schema() for key, schema in engine.actions.items() if key in DIAGNOSTICS}
-        used = len({e['run_key'] for e in repository.experiments(hid) if e['phase'] == 'diagnostic'})
-        for _ in range(used, run['diagnostic_budget']):
-            if not actions:
-                break
-            decision = await llm.generate(DiagnosticDecision,
-                'Choose one registered diagnostic action or stop. Inherit the frozen specification; never redefine '
-                'primary settings. Arguments must match the supplied action schema. Every new diagnostic is exploratory. '
-                'Use observed tool results to decide whether another diagnostic can address an unresolved limitation.',
-                {'spec': spec_for(hid).model_dump(mode='json'), 'actions': actions,
-                 'observations': repository.experiments(hid), 'remaining_calls': run['diagnostic_budget'] - used})
-            if decision.action == 'stop':
-                break
-            await execute(run['round_id'], hid, decision.action, decision.parameters, 'diagnostic', decision.reason)
-            used += 1
-        advance(run['round_id'], 'submit_result')
-        return state
-
     async def submit_result(state):
         run = repository.run(state['round_id'])
         hid = run['current_hypothesis_id']
@@ -262,15 +216,11 @@ def build_research_graph(llm: StructuredLLM | None, validator: Validator, reposi
     async def validate(state):
         run = repository.run(state['round_id'])
         await event('validate', f"Submitting persisted result {run['result_id']} for independent A2A review")
-        try:
-            review = await validator.validate(ValidationRequest(result_id=run['result_id'],
-                hypothesis_id=run['current_hypothesis_id'], focus='Timing, provenance, primary family correction and methodology'), report)
-            saved = repository.review(run['result_id'])
-            if saved is None or saved != review or review.result_id != run['result_id']:
-                raise ValidationUnavailable('A2A review does not match an independently persisted review')
-        except ValidationUnavailable as exc:
-            advance(run['round_id'], 'validate', state='waiting_review', error_code=str(exc))
-            return state
+        review = await validator.validate(ValidationRequest(result_id=run['result_id'],
+            hypothesis_id=run['current_hypothesis_id'], focus='Timing, provenance, primary family correction and methodology'), report)
+        saved = repository.review(run['result_id'])
+        if saved is None or saved != review or review.result_id != run['result_id']:
+            raise ValueError('A2A review does not match an independently persisted review')
         advance(run['round_id'], 'review_router', review_id=review.review_id)
         return state
 
@@ -351,10 +301,13 @@ def build_research_graph(llm: StructuredLLM | None, validator: Validator, reposi
                      result['evidence_experiment_ids'], review.review_id, 'independently_reviewed'))
         return state
 
-    nodes = {'context_build_up': context_build_up, 'intent': intent, 'load_research_context': load_research_context,
+    context_node = partial(context_build_up, memory=memory, market=market, repository=repository, report=report)
+    diagnostics_node = partial(run_react_loop, llm=llm, engine=engine, repository=repository, report=report)
+    nodes = {'context_build_up': context_node, 'intent': intent, 'load_research_context': load_research_context,
+        'retrieve_skills': retrieve_skills,
         'generate_hypotheses': generate_hypotheses, 'freeze_hypotheses': freeze_hypotheses,
         'execute_main_experiments': execute_main_experiments, 'multiple_testing_correction': multiple_testing_correction,
-        'select_current_hypothesis': select_current_hypothesis, 'research_diagnostics': research_diagnostics,
+        'select_current_hypothesis': select_current_hypothesis, 'research_diagnostics': diagnostics_node,
         'submit_result': submit_result, 'validate': validate, 'review_router': route_review,
         'supplementary_test': supplementary_test, 'finalize_hypothesis': finalize_hypothesis,
         'hypothesis_router': route_hypothesis, 'summarize': summarize, 'update_memory': update_memory}
